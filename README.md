@@ -1,0 +1,133 @@
+# SvelteKit app on Widefleet
+
+A test app for installing apps from GitHub on Widefleet.
+
+
+This is an independent app project. It needs Node.js 22.18 or newer, an existing pnpm 10.34.5 or newer installation and an installed Widefleet CLI release. With pnpm's default version management, the project automatically downloads and uses its pinned pnpm 12.4.2. Docker and the Widefleet source repository are not required on the developer machine.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm check
+pnpm dev
+```
+
+Local development uses a synthetic identity. Deployed apps receive the verified company identity as `locals.user`; the platform enforces SSO before forwarding requests. The starter includes D1 notes and private R2 photos.
+
+## Deploy
+
+Connect to your company, then authenticate. The CLI uses company-provided or saved configuration. Otherwise, it asks for your work email or company domain. Approve the device code in your browser; subsequent commands use the saved URL and session.
+
+```sh
+widefleet login
+widefleet deploy
+```
+
+For an agent or noninteractive terminal, use `widefleet login --email employee@example.com` or `widefleet login --domain example.com`. IT must publish the company's TXT record or HTTPS discovery file, or preconfigure the agent's environment. Run `widefleet config show` to inspect the selected URL. An explicit URL supplied by IT remains supported through `widefleet login --url https://platform.example.com`.
+
+Check `name` in `wrangler.jsonc` before your first deployment. `widefleet init` derives it from the project directory. The first deployment creates the app on your selected platform. Later deployments with the same name update that app.
+
+Run `widefleet deploy` from the project directory or pass `--config /path/to/wrangler.jsonc`. The CLI builds your project, uploads it and waits for activation. Use `--no-wait` to return as soon as the deployment is queued.
+
+For scripts that target a specific app, find its ID with `widefleet apps` and run `widefleet deploy APP_UUID`. This overrides the configured name for that deployment.
+
+Login uses an unlocked OS credential store by default. In a headless Unix shell, a CLI build with `--session-file` support can instead store the session in an explicitly selected, unencrypted file:
+
+```sh
+export PLATFORM_SESSION_FILE="$HOME/.local/state/widefleet/session.json"
+widefleet login
+```
+
+Keep this variable set for subsequent commands, including `widefleet logout`. The CLI creates a private directory (`0700`) and file (`0600`), renews tokens automatically and binds the file to the selected platform. Keep the file outside this project and shared artifacts. For externally managed credentials, an operator may supply a short-lived API access token as `PLATFORM_ACCESS_TOKEN`; it takes precedence over the saved session and is not renewed automatically. Never commit credentials. See [CLI authentication](https://widefleet.com/docs/reference/authentication) for session storage and renewal details.
+
+## App contract
+
+- Edit `src/routes` to build your app. Read `locals.user` in server loads and handlers, or `getRequestEvent().locals.user` in remote functions; the server hook validates the platform identity headers.
+- The notes example reads and saves through the remote functions in `src/lib/notes.remote.ts`. `vite.config.ts` enables SvelteKit's `experimental.remoteFunctions` and Svelte's `experimental.async` for them. A shared note appears at once and is marked until the server confirms it; if it cannot be saved, it returns to the form. The browser reduces photos larger than 1600 pixels to JPEG before uploading them.
+- Declare D1, R2, KV, static assets and plain text variables in `wrangler.jsonc`. Resource names remain stable across deployments. The initial names are isolated per app.
+- `src/worker.ts` is the Worker entry. It serves the SvelteKit app, which adapter-cloudflare builds to `build/sveltekit.js` as configured in `tools/sveltekit.wrangler.jsonc`, and exports the app's API from `src/service.ts`. The CLI bundles it into a single Worker module. The CLI validates configuration before uploading.
+- Agents and other apps call the methods of `Notes` in `src/service.ts`. Widefleet publishes them with their TSDoc comments; see [app services](https://widefleet.com/docs/guides/app-services).
+- Use `locals.user` for the platform's authenticated identity. The platform handles login, strips cookies from app requests and removes `Set-Cookie` from app responses.
+- Database and file contents survive code deployments and rollback. Apply schema migrations explicitly with `widefleet migrations`; deployments do not run them.
+- TypeScript uses strictest; `pnpm check` runs type checking, Oxfmt and type-aware Oxlint with anti-slop. Generated Worker JavaScript is excluded from TypeScript checking.
+
+After the parent app exists, run `widefleet preview --name review` to build and deploy an isolated preview. It inherits app access groups, but has separate data, network permissions and connector grants. Use `widefleet events APP_UUID DEPLOYMENT_UUID` for deployment diagnostics and `widefleet rollback APP_UUID ARTIFACT_UUID` for a retained code version.
+
+## Database migrations
+
+Migrations need an already deployed D1 binding. Add reviewed SQL files such as `migrations/0001_add_tasks.sql`, then run:
+
+```sh
+widefleet migrations list DB
+widefleet migrations apply DB
+```
+
+`DB` is the binding in `wrangler.jsonc`. Applied files are tracked by name; add new files rather than editing applied ones. Each file is transactional; earlier successful files remain applied if a later file fails. Fix the pending file and retry. For a new database, first deploy code that declares the binding and can start without the new schema. Then migrate and deploy code that uses it. Keep changes compatible with the currently serving app; code rollback does not undo schema changes.
+
+## Storage and Workflows
+
+The notes app stores text in D1 and photos in R2. Keep the resource identifiers in `wrangler.jsonc` stable when changing the app. A preview starts with its own data. Rolling back code keeps the notes and photos.
+
+For background work, export your Workflow class alongside the existing handler in `src/worker.ts`. Add it to `workflows` in `wrangler.jsonc` and check the deployed name with `widefleet workflows definitions`. The [Workflow guide](https://widefleet.com/docs/guides/workflows) shows how to wait for approval and how to schedule a run.
+
+## Network access
+
+Choose which HTTPS origins the backend and browser can reach separately.
+
+After the app exists, an owner or administrator can grant exact HTTPS origins through the normal login and CLI:
+
+```sh
+widefleet login --scope platform:read platform:write network:manage
+widefleet network
+widefleet network allow https://api.example.com
+widefleet network allow https://assets.example.com --browser
+widefleet network deny https://api.example.com
+```
+
+Commands use this project's configured name; `--app NAME` selects another existing app. Changes wait for activation unless `--no-wait` is supplied. Backend and browser lists start empty. Same-origin browser requests and resource bindings remain usable. Manage network permissions through the platform CLI or UI. Grants persist across code rollbacks, and previews have their own permissions.
+
+A browser grant allows connections and resource loading, including scripts/styles, from that origin. The platform enforces CSP on app responses: same-origin/inline scripts and styles are allowed; frames, objects and Web Workers are blocked. Top-level navigation to external pages remains possible. Reload open tabs to receive policy changes. Backend redirects are checked at every hop. Body-preserving redirects can replay fully sent uploads up to 1 MiB; original uploads are streamed without that limit.
+
+## Runtime diagnostics
+
+The starter reports unexpected SvelteKit server errors and browser JavaScript errors automatically. Browser reporting includes client navigation errors, global errors and unhandled promise rejections. Reports go to the authenticated `/_widefleet/errors` endpoint and reach the runtime logs through structured `console.error` output. Expected HTTP errors below 500 do not produce error reports. Server requests include their HTTP status, so a plain 5xx response is also visible even without a thrown exception.
+
+When catching a technical failure intentionally, report it before returning a fallback:
+
+```ts
+// In a server handler, pass the SvelteKit request event.
+import { captureError } from "#lib/server/capture-error.ts";
+captureError(cause, event);
+```
+
+```ts
+// In browser code, use the browser helper instead.
+import { captureError } from "#lib/capture-error.ts";
+captureError(cause);
+```
+
+Keep the existing authentication hook when extending `hooks.server.ts`. The browser helper deduplicates repeated errors and limits reporting; it does not retry failed delivery. Reporting is best-effort. It omits cookies, headers, request bodies and URL query strings, but exception messages can still contain application data. Avoid putting credentials or sensitive inputs in exception messages.
+
+The build generates source maps for both environments. The CLI uploads `.map` files as private deployment artifacts and excludes them from the public asset manifest. The server map follows esbuild's combined output back through SvelteKit's build maps. Each upload records the SvelteKit build version, which browser reports keep even when an old tab outlives a deployment.
+
+Existing apps can adopt the integration by copying `src/hooks.client.ts`, the error helpers in `src/lib`, and the corresponding additions to `hooks.server.ts`, `app.d.ts` and `vite.config.ts`. Merge those hooks with app-specific behavior and deploy a new build.
+
+With the installation's ClickHouse telemetry enabled, query runtime errors directly:
+
+```sh
+widefleet logs --level error --since 1h --json
+widefleet logs --source browser --json
+widefleet logs --deployment DEPLOYMENT_UUID --json
+widefleet logs --request-id REQUEST_ID --json
+widefleet logs --trace-id TRACE_ID --json
+widefleet logs --follow --json
+```
+
+The command resolves `name` in `wrangler.jsonc` using read-only access. An explicit app name or UUID overrides that name. The default is the latest 100 records received within the last hour; `--limit` accepts 1–500 and `--since` accepts `30m`, `1h`, `7d` or an ISO timestamp. `--until` bounds historical queries. `--level` is a minimum severity, `--query` searches the original message body, and `--json` emits one object per line with stack frames, build/deployment IDs and request/trace IDs when available. Redirected stdout also defaults to JSON lines. Original source-map columns are one-based.
+
+`--follow` polls for newly ingested records, including delayed exports, and uses an overlap to avoid losing concurrent writes. Output follows arrival order; timestamps can therefore go backwards. It can backfill additional records from the overlap after the initial history. Stop with Ctrl-C. The browser sender and runtime exporter are bounded and best-effort; successful application requests do not depend on telemetry delivery. A telemetry outage is reported by the CLI rather than shown as an empty result.
+
+Use app logs for HTTP console output and exceptions. For RPC calls, record diagnostics in the HTTP handler that calls the service.
+
+## Connect to other apps
+
+Connect this app to an installed template, such as Gmail or Outlook, or to another app's API, and call its methods directly from server code, for example `env.GMAIL.messagesList(...)`. After the first deploy, the app's owner or a collaborator connects it with `widefleet connect`; agents on Widefleet's MCP server use the `bind` method of Widefleet's own service. See [Connect a caller](https://widefleet.com/docs/guides/app-services#connect-a-caller).
